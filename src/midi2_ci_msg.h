@@ -28,7 +28,7 @@
  * Part of midi2 - Portable MIDI 2.0 library (C99)
  * https://github.com/sauloverissimo/midi2
  *
- * Spec: MIDI-CI (M2-101-UM v1.2, Jun 2023)
+ * Spec: MIDI-CI (M2-101-UM v1.2.1, Dec 2025)
  */
 
 #ifndef MIDI2_CI_MSG_H
@@ -46,7 +46,7 @@ extern "C" {
  * midi2_ci_msg -- MIDI-CI message construction and parsing
  *
  * Header-only, stateless. Builds and reads MIDI-CI SysEx payloads
- * per M2-101-UM MIDI-CI Specification v1.2.
+ * per M2-101-UM MIDI-CI Specification v1.2.1.
  *
  * All build functions write into a caller-provided buffer and return
  * the number of bytes written. The buffer does NOT include F0/F7
@@ -62,10 +62,10 @@ extern "C" {
 
 #define MIDI2_CI_BROADCAST_MUID  UINT32_C(0x0FFFFFFF)
 #define MIDI2_CI_VERSION_1       0x01
-#define MIDI2_CI_VERSION_2       0x02  /* current: MIDI-CI v1.2 */
+#define MIDI2_CI_VERSION_2       0x02  /* current: MIDI-CI v1.2 and v1.2.1 */
 
 /*--------------------------------------------------------------------+
- * Sub-ID#2 values (Appendix D, M2-101-UM)
+ * Sub-ID#2 values (Appendix E, M2-101-UM v1.2.1)
  *--------------------------------------------------------------------*/
 enum {
   /* Category 7: Management (0x70-0x7F) */
@@ -127,7 +127,8 @@ enum {
   MIDI2_CI_NAK_VERSION_ERR       = 0x02,
   MIDI2_CI_NAK_CH_NOT_IN_USE     = 0x03,
   MIDI2_CI_NAK_PROFILE_NOT_SUPP  = 0x04,
-  MIDI2_CI_NAK_TERMINATE_PE      = 0x20,
+  MIDI2_CI_NAK_PE_RESEND_CHUNK   = 0x12,  /* PE Flow Control (v1.2.1) */
+  MIDI2_CI_NAK_TERMINATE_PE      = 0x20,  /* Status Data: see below */
   MIDI2_CI_NAK_PE_OUT_OF_SEQ     = 0x21,
   MIDI2_CI_NAK_ERROR_RETRY       = 0x40,
   MIDI2_CI_NAK_MALFORMED         = 0x41,
@@ -141,6 +142,15 @@ enum {
 enum {
   MIDI2_CI_ACK_OK                = 0x00,
   MIDI2_CI_ACK_TIMEOUT_WAIT      = 0x10,
+  MIDI2_CI_ACK_PE_SEND_NEXT      = 0x11,  /* PE Flow Control (v1.2.1) */
+};
+
+/*--------------------------------------------------------------------+
+ * Status Data for NAK MIDI2_CI_NAK_TERMINATE_PE (Table 16, v1.2.1)
+ *--------------------------------------------------------------------*/
+enum {
+  MIDI2_CI_NAK_TERMINATE_BY_RESPONDER = 0x00,
+  MIDI2_CI_NAK_TERMINATE_BY_INITIATOR = 0x01,
 };
 
 /*--------------------------------------------------------------------+
@@ -759,6 +769,10 @@ static inline uint16_t midi2_ci_build_pe_subscribe_reply(
                                    body, body_len);
 }
 
+/* Notify (0x3F). MIDI-CI v1.2.1 §8.13: devices should not send it. ACK
+ * and NAK replace it, and a subscription update is a Subscription (0x38)
+ * message with "command":"notify". Receivers still honor it (M2-103
+ * §12.1.3), so the builder stays for interoperability tests. */
 static inline uint16_t midi2_ci_build_pe_notify(
     uint8_t *buf, uint8_t version, uint32_t src_muid, uint32_t dst_muid,
     uint8_t request_id, const uint8_t *header, uint16_t header_len,

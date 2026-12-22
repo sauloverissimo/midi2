@@ -13,7 +13,7 @@ These 4 documents plus the overview define the foundation of MIDI 2.0. A device 
 | Document | Title | Version | Published | midi2 Coverage |
 |----------|-------|---------|-----------|----------------|
 | **M2-100-U** | MIDI 2.0 Specification Overview | v1.1 | June 2023 | Reference only (defines minimum requirements) |
-| **M2-101-UM** | MIDI Capability Inquiry (MIDI-CI) | v1.2 | June 2023 | **100%** -- all 32 messages, 4 categories |
+| **M2-101-UM** | MIDI Capability Inquiry (MIDI-CI) | v1.2.1 | December 2025 | **100%** -- all 32 messages, 4 categories |
 | **M2-102-U** | Common Rules for MIDI-CI Profiles | v1.1 | June 2023 | Partial -- CI Profile messages covered; behavior rules are platform-level |
 | **M2-103-UM** | Common Rules for MIDI-CI Property Exchange | v1.2 | June 2023 | Partial -- CI PE messages covered; JSON schema interpretation is platform-level |
 | **M2-104-UM** | UMP Format and MIDI 2.0 Protocol | v1.1.2 | Oct 2023 | **100%** -- all message types MT 0x0 through MT 0xF |
@@ -39,7 +39,7 @@ Defines the bidirectional negotiation protocol. 32 message types in 4 categories
 | Property Exchange | 0x30-0x3F | Capabilities, Get/Set + Reply, Subscribe/Reply, Notify | Get/set device properties via JSON |
 | Process Inquiry | 0x40-0x4F | Capabilities, MIDI Message Report + Reply + End | Discover current state of MIDI parameters |
 
-**Minimum requirements** (Appendix E): Every MIDI-CI device shall: respond to Discovery, respond to Invalidate MUID, be able to send NAK.
+**Minimum requirements** (Appendix F): Every MIDI-CI device shall: respond to Discovery, respond to Invalidate MUID, be able to send NAK.
 
 **Deprecated**: Protocol Negotiation (0x10-0x1F) -- replaced by UMP Stream Configuration in M2-104-UM.
 
@@ -186,7 +186,7 @@ MIDI 2.0 specs use version numbers. Key versions supported by midi2:
 | Spec | midi2 implements | Notes |
 |------|-----------------|-------|
 | UMP v1.1.2 | Full | Latest as of Oct 2023 |
-| MIDI-CI v1.2 | Full messages, v1 + v2 fields | Version-conditional field handling |
+| MIDI-CI v1.2.1 | Full messages, v1 + v2 fields | Version-conditional field handling |
 | PE Common Rules v1.2 | Message format only | JSON content is platform-level |
 | Bit Scaling v1.0.2 | Full | Round-trip safe algorithm |
 

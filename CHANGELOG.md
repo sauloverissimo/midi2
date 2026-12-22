@@ -4,6 +4,34 @@ Format based on Keep a Changelog. This project follows Semantic Versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- The `midi2_ci` responder handles PE Subscription (M2-103 §11) when the state
+  has a subscriber registry (`midi2_ci_init_ex`). A Subscription `"start"` on a
+  subscribable resource registers the Initiator and replies with a
+  `subscribeId`; `"end"` from the same Initiator ends it.
+- `midi2_ci_notify_property_changed` sends a Subscription message (0x38) with
+  `"command":"notify"` and the `subscribeId`, on the Group the subscription
+  was started on. It no longer sends the Notify message (0x3F), which MIDI-CI
+  v1.2.1 §8.13 says devices should not send.
+- Invalidate MUID ends the subscriptions held by that MUID, and all of them
+  when it names the responder or the responder changes its MUID.
+- The built-in ResourceList adds `"canSubscribe":true` to subscribable
+  resources.
+- `midi2_ci_subscriber` gains `subscribe_id` and `group`; `midi2_ci_state`
+  gains `pe_request_id`. Both structs are caller-allocated, so code that
+  declares them needs a rebuild only.
+- Spec references move to MIDI-CI v1.2.1 (M2-101-UM, December 2025).
+
+### Added
+
+- ACK status `MIDI2_CI_ACK_PE_SEND_NEXT` (0x11), NAK status
+  `MIDI2_CI_NAK_PE_RESEND_CHUNK` (0x12), and the NAK 0x20 status data values
+  `MIDI2_CI_NAK_TERMINATE_BY_RESPONDER` / `MIDI2_CI_NAK_TERMINATE_BY_INITIATOR`
+  from MIDI-CI v1.2.1 Tables 14 and 16.
+- A Reply to Subscription (0x39) is consumed quietly, also with
+  `nak_on_unknown` set.
+
 ## [0.10.2]
 
 ### Fixed

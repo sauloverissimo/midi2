@@ -1294,8 +1294,11 @@ static void test_subscribe_requires_subscribers_array(void) {
   PASS();
 }
 
+/* M2-103 §11: a subscription update is a Subscription message (0x38) with
+ * "command":"notify". MIDI-CI v1.2.1 §8.13: devices should not send the
+ * Notify message (0x3F). */
 static void test_notify_property_changed_emits(void) {
-  TEST("notify_property_changed: emits PE Notify to each subscriber");
+  TEST("notify_property_changed: one 0x38 notify per subscriber, no 0x3F");
   midi2_ci_state s;
   midi2_ci_init_ex(&s, 0x5555, NULL, 0, test_props, 4, test_subs, 4);
   midi2_ci_set_write_fn(&s, capture_write, NULL);
@@ -1308,16 +1311,392 @@ static void test_notify_property_changed_emits(void) {
   CHECK(midi2_ci_notify_property_changed(&s, "Temp") == MIDI2_CI_OK, "returns OK");
   CHECK(write_pos > 0, "UMP emitted");
 
-  /* Scan captured SysEx for PE Notify (sub-ID 0x3F) -- should see 2 frames. */
   uint8_t body[512];
   uint16_t n = extract_sysex7_data(body, sizeof body);
-  int notifies = 0;
+  int subs_msgs = 0, legacy = 0;
   uint16_t i;
   for (i = 0; i + 13 <= n; i++) {
-    if (body[i] == 0x7E && body[i + 2] == 0x0D && body[i + 3] == 0x3F)
-      notifies++;
+    if (body[i] != 0x7E || body[i + 2] != 0x0D) continue;
+    if (body[i + 3] == 0x38) subs_msgs++;
+    if (body[i + 3] == 0x3F) legacy++;
   }
-  CHECK(notifies == 2, "two PE Notify frames emitted");
+  CHECK(subs_msgs == 2, "two Subscription (0x38) frames emitted");
+  CHECK(legacy == 0, "no Notify (0x3F) frame emitted");
+  CHECK(blob_contains(body, n, "\"command\":\"notify\""), "command notify");
+  PASS();
+}
+
+/*--------------------------------------------------------------------+
+ * PE Subscription (M2-103 §11) handled by the responder
+ *--------------------------------------------------------------------*/
+
+#define SUB_INIT_MUID  0x0123456u
+#define SUB_INIT_MUID2 0x0654321u
+
+static midi2_ci_subscriber sub_slots[4];
+
+static void sub_setup(midi2_ci_state *s, midi2_ci_subscriber *slots, uint8_t cap) {
+  midi2_ci_init_ex(s, 0x0A0B0C0, NULL, 0, test_props, 4, slots, cap);
+  midi2_ci_set_identity(s, 0x7D, 1, 1, 1);
+  midi2_ci_set_write_fn(s, capture_write, NULL);
+  midi2_ci_add_property_static(s, "Temp", "22");
+  midi2_ci_add_property_static(s, "Fixed", "1");
+  midi2_ci_pe_set_subscribable(s, "Temp", true);
+  reset();
+}
+
+/* Feed an inbound Subscription (0x38) with the given header JSON. */
+static bool sub_send(midi2_ci_state *s, uint8_t group, uint32_t src_muid,
+                     uint8_t req_id, const char *hdr) {
+  uint8_t req[128];
+  uint16_t req_len = midi2_ci_build_pe_subscribe(req, MIDI2_CI_VERSION_2,
+      src_muid, s->muid, req_id, (const uint8_t *)hdr, (uint16_t)strlen(hdr),
+      1, 1, NULL, 0);
+  return midi2_ci_process_sysex(s, group, req, req_len);
+}
+
+/* Copy the "subscribeId" string value out of a header. Returns its length,
+ * or -1 when absent. */
+static int hdr_subscribe_id(const uint8_t *hdr, uint16_t n, char out[16]) {
+  static const char KEY[] = "\"subscribeId\":\"";
+  uint16_t kl = (uint16_t)(sizeof(KEY) - 1), i, j;
+  for (i = 0; (uint16_t)(i + kl) <= n; i++) {
+    if (memcmp(&hdr[i], KEY, kl) != 0) continue;
+    for (j = 0; (uint16_t)(i + kl + j) < n && hdr[i + kl + j] != '"' && j < 15; j++)
+      out[j] = (char)hdr[i + kl + j];
+    out[j] = '\0';
+    return (int)j;
+  }
+  return -1;
+}
+
+static bool valid_subscribe_id(const char *id, int len) {
+  int i;
+  if (len < 1 || len > 8) return false;
+  for (i = 0; i < len; i++) {
+    char c = id[i];
+    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return false;
+  }
+  return true;
+}
+
+static void test_sub_start_replies_with_subscribe_id(void) {
+  TEST("Subscription start: 0x39 reply, status 200, valid subscribeId");
+  midi2_ci_state s;
+  sub_setup(&s, sub_slots, 4);
+  bool h = sub_send(&s, 0, SUB_INIT_MUID, 0x11,
+                    "{\"command\":\"start\",\"resource\":\"Temp\"}");
+  uint8_t r[128];
+  uint16_t n = extract_sysex7_data(r, sizeof r);
+  CHECK(h, "handled");
+  CHECK(n > 16, "reply present");
+  CHECK(r[3] == 0x39, "Reply to Subscription sub-ID");
+  CHECK(midi2_ci_get_dst_muid(r) == SUB_INIT_MUID, "addressed to initiator");
+  CHECK(r[13] == 0x11, "request id echoed");
+  uint16_t hl = midi2_ci_read_14(&r[14]);
+  CHECK(blob_contains(&r[16], hl, "\"status\":200"), "status 200");
+  char id[16];
+  int il = hdr_subscribe_id(&r[16], hl, id);
+  CHECK(valid_subscribe_id(id, il), "subscribeId is 1-8 chars of a-z0-9_");
+  CHECK(midi2_ci_get_subscriber_count(&s) == 1, "one subscriber registered");
+  PASS();
+}
+
+static void test_sub_start_key_order(void) {
+  TEST("Subscription start: resource before command is accepted");
+  midi2_ci_state s;
+  sub_setup(&s, sub_slots, 4);
+  sub_send(&s, 0, SUB_INIT_MUID, 1, "{\"resource\":\"Temp\",\"command\":\"start\"}");
+  uint8_t r[128];
+  uint16_t n = extract_sysex7_data(r, sizeof r);
+  CHECK(n > 16 && r[3] == 0x39, "reply present");
+  CHECK(blob_contains(&r[16], midi2_ci_read_14(&r[14]), "\"status\":200"), "status 200");
+  CHECK(midi2_ci_get_subscriber_count(&s) == 1, "registered");
+  PASS();
+}
+
+static void test_sub_start_rejections(void) {
+  midi2_ci_state s;
+  uint8_t r[128];
+  uint16_t n;
+
+  TEST("Subscription start: non-subscribable resource -> 405");
+  sub_setup(&s, sub_slots, 4);
+  sub_send(&s, 0, SUB_INIT_MUID, 1, "{\"command\":\"start\",\"resource\":\"Fixed\"}");
+  n = extract_sysex7_data(r, sizeof r);
+  CHECK(n > 16 && r[3] == 0x39, "reply present");
+  CHECK(blob_contains(&r[16], midi2_ci_read_14(&r[14]), "\"status\":405"), "status 405");
+  CHECK(midi2_ci_get_subscriber_count(&s) == 0, "nothing registered");
+  PASS();
+
+  TEST("Subscription start: unknown resource -> 404");
+  sub_setup(&s, sub_slots, 4);
+  sub_send(&s, 0, SUB_INIT_MUID, 1, "{\"command\":\"start\",\"resource\":\"Nope\"}");
+  n = extract_sysex7_data(r, sizeof r);
+  CHECK(n > 16 && r[3] == 0x39, "reply present");
+  CHECK(blob_contains(&r[16], midi2_ci_read_14(&r[14]), "\"status\":404"), "status 404");
+  PASS();
+
+  TEST("Subscription start: no resource in header -> 400");
+  sub_setup(&s, sub_slots, 4);
+  sub_send(&s, 0, SUB_INIT_MUID, 1, "{\"command\":\"start\"}");
+  n = extract_sysex7_data(r, sizeof r);
+  CHECK(n > 16 && r[3] == 0x39, "reply present");
+  CHECK(blob_contains(&r[16], midi2_ci_read_14(&r[14]), "\"status\":400"), "status 400");
+  PASS();
+
+  TEST("Subscription: missing command -> 400");
+  sub_setup(&s, sub_slots, 4);
+  sub_send(&s, 0, SUB_INIT_MUID, 1, "{\"resource\":\"Temp\"}");
+  n = extract_sysex7_data(r, sizeof r);
+  CHECK(n > 16 && r[3] == 0x39, "reply present");
+  CHECK(blob_contains(&r[16], midi2_ci_read_14(&r[14]), "\"status\":400"), "status 400");
+  CHECK(midi2_ci_get_subscriber_count(&s) == 0, "nothing registered");
+  PASS();
+}
+
+static void test_sub_start_registry_full(void) {
+  TEST("Subscription start: registry full -> 343 Too Many Requests");
+  midi2_ci_subscriber one[1];
+  midi2_ci_state s;
+  sub_setup(&s, one, 1);
+  sub_send(&s, 0, SUB_INIT_MUID, 1, "{\"command\":\"start\",\"resource\":\"Temp\"}");
+  reset();
+  sub_send(&s, 0, SUB_INIT_MUID2, 2, "{\"command\":\"start\",\"resource\":\"Temp\"}");
+  uint8_t r[128];
+  uint16_t n = extract_sysex7_data(r, sizeof r);
+  CHECK(n > 16 && r[3] == 0x39, "reply present");
+  CHECK(blob_contains(&r[16], midi2_ci_read_14(&r[14]), "\"status\":343"), "status 343");
+  CHECK(midi2_ci_get_subscriber_count(&s) == 1, "still one");
+  PASS();
+}
+
+static void test_sub_ids_distinct_and_idempotent(void) {
+  TEST("Subscription start: distinct ids per initiator, same id on repeat");
+  midi2_ci_state s;
+  uint8_t r[128];
+  char a[16], b[16], a2[16];
+  int al, bl, a2l;
+  sub_setup(&s, sub_slots, 4);
+
+  sub_send(&s, 0, SUB_INIT_MUID, 1, "{\"command\":\"start\",\"resource\":\"Temp\"}");
+  extract_sysex7_data(r, sizeof r);
+  al = hdr_subscribe_id(&r[16], midi2_ci_read_14(&r[14]), a);
+  reset();
+  sub_send(&s, 0, SUB_INIT_MUID2, 2, "{\"command\":\"start\",\"resource\":\"Temp\"}");
+  extract_sysex7_data(r, sizeof r);
+  bl = hdr_subscribe_id(&r[16], midi2_ci_read_14(&r[14]), b);
+  reset();
+  sub_send(&s, 0, SUB_INIT_MUID, 3, "{\"command\":\"start\",\"resource\":\"Temp\"}");
+  extract_sysex7_data(r, sizeof r);
+  a2l = hdr_subscribe_id(&r[16], midi2_ci_read_14(&r[14]), a2);
+
+  CHECK(al > 0 && bl > 0 && a2l > 0, "three replies carry ids");
+  CHECK(strcmp(a, b) != 0, "different initiators get different ids");
+  CHECK(strcmp(a, a2) == 0, "repeat start returns the same id");
+  CHECK(midi2_ci_get_subscriber_count(&s) == 2, "two subscriptions, not three");
+  PASS();
+}
+
+static void test_sub_notify_carries_id_and_group(void) {
+  TEST("notify after start: 0x38 notify, same subscribeId, same group");
+  midi2_ci_state s;
+  uint8_t r[128];
+  char id[16], nid[16];
+  sub_setup(&s, sub_slots, 4);
+  sub_send(&s, 3, SUB_INIT_MUID, 1, "{\"command\":\"start\",\"resource\":\"Temp\"}");
+  extract_sysex7_data(r, sizeof r);
+  int il = hdr_subscribe_id(&r[16], midi2_ci_read_14(&r[14]), id);
+  reset();
+
+  CHECK(midi2_ci_notify_property_changed(&s, "Temp") == MIDI2_CI_OK, "OK");
+  uint16_t n = extract_sysex7_data(r, sizeof r);
+  CHECK(n > 16, "frame emitted");
+  CHECK(((write_buf[0] >> 24) & 0x0F) == 3, "sent on the subscription's group");
+  CHECK(r[3] == 0x38, "Subscription sub-ID");
+  CHECK(midi2_ci_get_src_muid(r) == s.muid, "from responder");
+  CHECK(midi2_ci_get_dst_muid(r) == SUB_INIT_MUID, "to subscriber");
+  uint16_t hl = midi2_ci_read_14(&r[14]);
+  CHECK(blob_contains(&r[16], hl, "\"command\":\"notify\""), "command notify");
+  int nl = hdr_subscribe_id(&r[16], hl, nid);
+  CHECK(il > 0 && nl == il && strcmp(id, nid) == 0, "same subscribeId");
+  CHECK(midi2_ci_read_14(&r[16 + hl + 4]) == 0, "no body");
+  PASS();
+}
+
+static void test_sub_end(void) {
+  midi2_ci_state s;
+  uint8_t r[128];
+  char id[16], hdr[96];
+  uint16_t n;
+
+  TEST("Subscription end: wrong initiator or unknown id -> 404, kept");
+  sub_setup(&s, sub_slots, 4);
+  sub_send(&s, 0, SUB_INIT_MUID, 1, "{\"command\":\"start\",\"resource\":\"Temp\"}");
+  extract_sysex7_data(r, sizeof r);
+  CHECK(hdr_subscribe_id(&r[16], midi2_ci_read_14(&r[14]), id) > 0, "got id");
+  reset();
+  snprintf(hdr, sizeof hdr, "{\"command\":\"end\",\"subscribeId\":\"%s\"}", id);
+  sub_send(&s, 0, SUB_INIT_MUID2, 2, hdr);
+  n = extract_sysex7_data(r, sizeof r);
+  CHECK(n > 16 && r[3] == 0x39, "reply present");
+  CHECK(blob_contains(&r[16], midi2_ci_read_14(&r[14]), "\"status\":404"), "404 for other MUID");
+  reset();
+  sub_send(&s, 0, SUB_INIT_MUID, 3, "{\"command\":\"end\",\"subscribeId\":\"zzzzzzzzz\"}");
+  n = extract_sysex7_data(r, sizeof r);
+  CHECK(n > 16 && blob_contains(&r[16], midi2_ci_read_14(&r[14]), "\"status\":404"),
+        "404 for unknown id");
+  CHECK(midi2_ci_get_subscriber_count(&s) == 1, "subscription kept");
+  PASS();
+
+  TEST("Subscription end: owner ends it, 200, notify then silent");
+  reset();
+  sub_send(&s, 0, SUB_INIT_MUID, 4, hdr);
+  n = extract_sysex7_data(r, sizeof r);
+  CHECK(n > 16 && r[3] == 0x39, "reply present");
+  CHECK(blob_contains(&r[16], midi2_ci_read_14(&r[14]), "\"status\":200"), "status 200");
+  CHECK(midi2_ci_get_subscriber_count(&s) == 0, "removed");
+  reset();
+  midi2_ci_notify_property_changed(&s, "Temp");
+  CHECK(write_pos == 0, "no update after end");
+  PASS();
+}
+
+static void test_sub_invalidate_muid_ends_subscriptions(void) {
+  TEST("Invalidate MUID of a subscriber ends its subscriptions (§11.5)");
+  midi2_ci_state s;
+  sub_setup(&s, sub_slots, 4);  /* no RNG installed on purpose */
+  sub_send(&s, 0, SUB_INIT_MUID, 1, "{\"command\":\"start\",\"resource\":\"Temp\"}");
+  sub_send(&s, 0, SUB_INIT_MUID2, 2, "{\"command\":\"start\",\"resource\":\"Temp\"}");
+  CHECK(midi2_ci_get_subscriber_count(&s) == 2, "two subscribed");
+  uint8_t inv[32];
+  uint16_t il = midi2_ci_build_invalidate_muid(inv, MIDI2_CI_VERSION_2,
+                                                0x0777777, SUB_INIT_MUID);
+  midi2_ci_process_sysex(&s, 0, inv, il);
+  CHECK(midi2_ci_get_subscriber_count(&s) == 1, "only the invalidated one dropped");
+  reset();
+  midi2_ci_notify_property_changed(&s, "Temp");
+  uint8_t r[128];
+  uint16_t n = extract_sysex7_data(r, sizeof r);
+  CHECK(n > 16 && midi2_ci_get_dst_muid(r) == SUB_INIT_MUID2, "survivor still notified");
+  PASS();
+}
+
+static void test_sub_invalidate_own_muid_ends_all(void) {
+  TEST("Invalidate MUID of the responder ends every subscription");
+  midi2_ci_state s;
+  sub_setup(&s, sub_slots, 4);
+  sub_send(&s, 0, SUB_INIT_MUID, 1, "{\"command\":\"start\",\"resource\":\"Temp\"}");
+  sub_send(&s, 0, SUB_INIT_MUID2, 2, "{\"command\":\"start\",\"resource\":\"Temp\"}");
+  uint8_t inv[32];
+  uint16_t il = midi2_ci_build_invalidate_muid(inv, MIDI2_CI_VERSION_2,
+                                                SUB_INIT_MUID, s.muid);
+  midi2_ci_process_sysex(&s, 0, inv, il);
+  CHECK(midi2_ci_get_subscriber_count(&s) == 0, "all dropped");
+  PASS();
+}
+
+static void test_sub_odd_messages(void) {
+  midi2_ci_state s;
+  uint8_t r[128];
+  uint16_t n;
+
+  TEST("Subscription notify/full/partial from a peer: left to the app");
+  sub_setup(&s, sub_slots, 4);
+  sub_send(&s, 0, SUB_INIT_MUID, 1, "{\"command\":\"start\",\"resource\":\"Temp\"}");
+  reset();
+  CHECK(!sub_send(&s, 0, SUB_INIT_MUID, 2, "{\"command\":\"notify\",\"subscribeId\":\"sub0\"}"),
+        "notify not handled");
+  CHECK(!sub_send(&s, 0, SUB_INIT_MUID, 3, "{\"command\":\"full\",\"subscribeId\":\"sub0\"}"),
+        "full not handled");
+  CHECK(!sub_send(&s, 0, SUB_INIT_MUID, 4, "{\"command\":\"partial\",\"subscribeId\":\"sub0\"}"),
+        "partial not handled");
+  CHECK(write_pos == 0, "no reply");
+  CHECK(midi2_ci_get_subscriber_count(&s) == 1, "own subscription untouched");
+  PASS();
+
+  TEST("Subscription: unknown command -> 400");
+  reset();
+  sub_send(&s, 0, SUB_INIT_MUID, 5, "{\"command\":\"stop\",\"resource\":\"Temp\"}");
+  n = extract_sysex7_data(r, sizeof r);
+  CHECK(n > 16 && r[3] == 0x39, "reply present");
+  CHECK(blob_contains(&r[16], midi2_ci_read_14(&r[14]), "\"status\":400"), "status 400");
+  PASS();
+
+  TEST("Subscription end without subscribeId -> 404");
+  reset();
+  sub_send(&s, 0, SUB_INIT_MUID, 6, "{\"command\":\"end\"}");
+  n = extract_sysex7_data(r, sizeof r);
+  CHECK(n > 16 && blob_contains(&r[16], midi2_ci_read_14(&r[14]), "\"status\":404"), "404");
+  CHECK(midi2_ci_get_subscriber_count(&s) == 1, "kept");
+  PASS();
+
+  TEST("Subscription: header length past the message -> 400, no crash");
+  {
+    const char hdr[] = "{\"command\":\"start\",\"resource\":\"Temp\"}";
+    uint8_t req[128];
+    uint16_t rl = midi2_ci_build_pe_subscribe(req, MIDI2_CI_VERSION_2,
+        SUB_INIT_MUID2, s.muid, 7, (const uint8_t *)hdr, (uint16_t)(sizeof hdr - 1),
+        1, 1, NULL, 0);
+    midi2_ci_write_14(&req[14], 120);  /* claims more header than present */
+    reset();
+    midi2_ci_process_sysex(&s, 0, req, (uint16_t)(rl - 10));
+    n = extract_sysex7_data(r, sizeof r);
+    CHECK(n > 16 && blob_contains(&r[16], midi2_ci_read_14(&r[14]), "\"status\":400"), "400");
+    CHECK(midi2_ci_get_subscriber_count(&s) == 1, "nothing registered");
+  }
+  PASS();
+}
+
+static void test_sub_reply_from_initiator_is_consumed(void) {
+  TEST("Reply to Subscription (0x39) from initiator: consumed, never NAKed");
+  midi2_ci_state s;
+  sub_setup(&s, sub_slots, 4);
+  midi2_ci_set_nak_on_unknown(&s, true);
+  const char hdr[] = "{\"status\":200}";
+  uint8_t req[64];
+  uint16_t rl = midi2_ci_build_pe_subscribe_reply(req, MIDI2_CI_VERSION_2,
+      SUB_INIT_MUID, s.muid, 0x05, (const uint8_t *)hdr, (uint16_t)(sizeof hdr - 1),
+      1, 1, NULL, 0);
+  bool h = midi2_ci_process_sysex(&s, 0, req, rl);
+  CHECK(h, "handled");
+  CHECK(write_pos == 0, "no NAK, no reply");
+  PASS();
+}
+
+static void test_sub_legacy_init_leaves_0x38_to_app(void) {
+  TEST("Subscription without registry: not handled, no reply (app's call)");
+  midi2_ci_state s;
+  midi2_ci_init(&s, 0x0A0B0C0, NULL, 0, test_props, 4);
+  midi2_ci_set_identity(&s, 0x7D, 1, 1, 1);
+  midi2_ci_set_write_fn(&s, capture_write, NULL);
+  midi2_ci_add_property_static(&s, "Temp", "22");
+  midi2_ci_pe_set_subscribable(&s, "Temp", true);
+  reset();
+  bool h = sub_send(&s, 0, SUB_INIT_MUID, 1, "{\"command\":\"start\",\"resource\":\"Temp\"}");
+  CHECK(!h, "not handled");
+  CHECK(write_pos == 0, "no reply");
+  PASS();
+}
+
+static void test_resource_list_can_subscribe(void) {
+  TEST("ResourceList: canSubscribe:true only on subscribable resources");
+  midi2_ci_state s;
+  sub_setup(&s, sub_slots, 4);
+  const char inq[] = "{\"resource\":\"ResourceList\"}";
+  uint8_t req[64];
+  uint16_t req_len = midi2_ci_build_pe_get(req, MIDI2_CI_VERSION_2,
+      SUB_INIT_MUID, s.muid, 0x01, (const uint8_t *)inq, (uint16_t)(sizeof(inq) - 1));
+  midi2_ci_process_sysex(&s, 0, req, req_len);
+  uint8_t r[256];
+  uint16_t n = extract_sysex7_data(r, sizeof r);
+  uint16_t hl = midi2_ci_read_14(&r[14]);
+  uint16_t off = (uint16_t)(16 + hl + 6);
+  CHECK(n > off, "body present");
+  CHECK(blob_contains(&r[off], (uint16_t)(n - off),
+                      "{\"resource\":\"Temp\",\"canSubscribe\":true}"), "Temp subscribable");
+  CHECK(blob_contains(&r[off], (uint16_t)(n - off), "{\"resource\":\"Fixed\"}"),
+        "Fixed plain");
   PASS();
 }
 
@@ -1509,6 +1888,21 @@ int main(void) {
   test_notify_property_changed_emits();
   test_notify_unknown_property();
   test_notify_without_subscribers_is_ok();
+
+  printf("\n[PE Subscription (M2-103 §11)]\n");
+  test_sub_start_replies_with_subscribe_id();
+  test_sub_start_key_order();
+  test_sub_start_rejections();
+  test_sub_start_registry_full();
+  test_sub_ids_distinct_and_idempotent();
+  test_sub_notify_carries_id_and_group();
+  test_sub_end();
+  test_sub_invalidate_muid_ends_subscriptions();
+  test_sub_invalidate_own_muid_ends_all();
+  test_sub_odd_messages();
+  test_sub_reply_from_initiator_is_consumed();
+  test_sub_legacy_init_leaves_0x38_to_app();
+  test_resource_list_can_subscribe();
 
   printf("\n[NULL Paths]\n");
   test_ci_init_null_safe();

@@ -28,7 +28,7 @@
  * Part of midi2 - Portable MIDI 2.0 library (C99)
  * https://github.com/sauloverissimo/midi2
  *
- * Spec: MIDI-CI (M2-101-UM v1.2, Jun 2023)
+ * Spec: MIDI-CI (M2-101-UM v1.2.1, Dec 2025)
  */
 
 #include "midi2_ci.h"
@@ -278,31 +278,72 @@ int midi2_ci_pe_set_subscribable(midi2_ci_state *state, const char *name,
   return MIDI2_CI_OK;
 }
 
+/* Subscription Id for a slot: "sub" + slot index in decimal. Unique among
+ * live subscriptions, at most 6 chars of [a-z0-9] (M2-103 §11.1 allows 8),
+ * and free for reuse once the slot is released. */
+static void ci_sub_assign_id(midi2_ci_subscriber *sub, uint8_t slot) {
+  char *p = sub->subscribe_id;
+  char digits[3];
+  uint8_t nd = 0;
+  *p++ = 's'; *p++ = 'u'; *p++ = 'b';
+  do { digits[nd++] = (char)('0' + (slot % 10u)); slot = (uint8_t)(slot / 10u); }
+  while (slot > 0u);
+  while (nd > 0u) *p++ = digits[--nd];
+  *p = '\0';
+}
+
+static void ci_sub_release(midi2_ci_state *state, uint8_t slot) {
+  memset(&state->subscribers[slot], 0, sizeof(midi2_ci_subscriber));
+  state->subscriber_count--;
+}
+
+/* Register (caller_muid, name) on group. An existing pair keeps its slot and
+ * Subscription Id. Returns the slot index, or -1 when the registry is full.
+ * The caller has already checked that name is a subscribable property. */
+static int ci_sub_add(midi2_ci_state *state, uint32_t caller_muid,
+                       const char *name, uint8_t group) {
+  uint8_t i;
+  size_t n;
+  int idx = find_subscriber_idx(state, caller_muid, name);
+  if (idx >= 0) return idx;  /* idempotent duplicate */
+  for (i = 0; i < state->subscriber_capacity; i++) {
+    midi2_ci_subscriber *sub = &state->subscribers[i];
+    if (sub->in_use) continue;
+    sub->caller_muid = caller_muid;
+    n = strlen(name);
+    if (n > 36) n = 36;
+    memcpy(sub->name_copy, name, n);
+    sub->name_copy[n] = '\0';
+    ci_sub_assign_id(sub, i);
+    sub->group = (uint8_t)(group & 0x0Fu);
+    sub->in_use = 1;
+    state->subscriber_count++;
+    return (int)i;
+  }
+  return -1;
+}
+
+/* M2-103 §11.5: an Invalidate MUID ends every subscription held by that MUID,
+ * and all of them when it names the Responder itself. */
+static void ci_sub_drop_muid(midi2_ci_state *state, uint32_t muid, bool all) {
+  uint8_t i;
+  if (state->subscribers == NULL) return;
+  for (i = 0; i < state->subscriber_capacity; i++) {
+    if (!state->subscribers[i].in_use) continue;
+    if (all || state->subscribers[i].caller_muid == muid) ci_sub_release(state, i);
+  }
+}
+
 int midi2_ci_subscribe_add(midi2_ci_state *state, uint32_t caller_muid,
                             const char *resource_name) {
-  uint8_t i;
   int pi;
-  size_t n;
   if (state == NULL || resource_name == NULL) return MIDI2_CI_ERR_NULL;
   if (state->subscribers == NULL) return MIDI2_CI_ERR_FULL;
   pi = find_property_idx(state, resource_name);
   if (pi < 0) return MIDI2_CI_ERR_NOT_FOUND;
   if (!state->properties[pi].subscribable) return MIDI2_CI_ERR_NOT_FOUND;
-  if (find_subscriber_idx(state, caller_muid, resource_name) >= 0) {
-    return MIDI2_CI_OK; /* idempotent duplicate */
-  }
-  for (i = 0; i < state->subscriber_capacity; i++) {
-    if (state->subscribers[i].in_use) continue;
-    state->subscribers[i].caller_muid = caller_muid;
-    n = strlen(resource_name);
-    if (n > 36) n = 36;
-    memcpy(state->subscribers[i].name_copy, resource_name, n);
-    state->subscribers[i].name_copy[n] = '\0';
-    state->subscribers[i].in_use = 1;
-    state->subscriber_count++;
-    return MIDI2_CI_OK;
-  }
-  return MIDI2_CI_ERR_FULL;
+  return (ci_sub_add(state, caller_muid, resource_name, 0) >= 0)
+      ? MIDI2_CI_OK : MIDI2_CI_ERR_FULL;
 }
 
 int midi2_ci_subscribe_remove(midi2_ci_state *state, uint32_t caller_muid,
@@ -311,10 +352,7 @@ int midi2_ci_subscribe_remove(midi2_ci_state *state, uint32_t caller_muid,
   if (state == NULL || resource_name == NULL) return MIDI2_CI_ERR_NULL;
   idx = find_subscriber_idx(state, caller_muid, resource_name);
   if (idx < 0) return MIDI2_CI_ERR_NOT_FOUND;
-  state->subscribers[idx].in_use = 0;
-  state->subscribers[idx].caller_muid = 0;
-  state->subscribers[idx].name_copy[0] = '\0';
-  state->subscriber_count--;
+  ci_sub_release(state, (uint8_t)idx);
   return MIDI2_CI_OK;
 }
 
@@ -333,22 +371,20 @@ static void ci_send(midi2_ci_state *state, uint8_t group,
 }
 
 /*--------------------------------------------------------------------+
- * PE Notify fan-out (v0.3.0)
+ * Subscription update fan-out (M2-103 §11)
  *
- * Walks the subscriber registry and, for every slot matching the
- * resource name, emits a PE Notify frame carrying a minimal JSON
- * header `{"resource":"<name>"}`. The actual property value is not
- * embedded; consumers issue a PE Get to fetch the new value. Matches
- * the common M2-103 pattern for PE where Notify signals invalidation.
+ * For every subscription on the resource, sends a Subscription message
+ * (0x38) with header {"command":"notify","subscribeId":"<id>"} and no
+ * body, on the Group the subscription was started on. The Initiator
+ * answers with a Reply to Subscription and refreshes with Inquiry: Get
+ * Property Data. "notify" fits any resource size, where "full" and
+ * "partial" are limited to one Chunk (§11.1.1). The Notify message
+ * (0x3F) is not sent: MIDI-CI v1.2.1 §8.13.
  *--------------------------------------------------------------------*/
 int midi2_ci_notify_property_changed(midi2_ci_state *state,
                                       const char *resource_name) {
-  /* JSON header template `{"resource":"<name>"}`. <name> is bounded by
-   * MIDI2_CI_RESOURCE_NAME_MAX (36 per M2-105) and stored in the
-   * subscriber's name_copy slot, so the worst-case header is
-   * 13 (prefix) + 36 (name) + 2 (suffix) = 51 bytes. Buffer of 64 is
-   * comfortable. No <stdio.h> dependency. */
-  static const char HDR_PREFIX[] = "{\"resource\":\"";
+  /* 35 (prefix) + 8 (id) + 2 (suffix) = 45 bytes worst case. */
+  static const char HDR_PREFIX[] = "{\"command\":\"notify\",\"subscribeId\":\"";
   static const char HDR_SUFFIX[] = "\"}";
   uint8_t i;
   int pi;
@@ -358,32 +394,32 @@ int midi2_ci_notify_property_changed(midi2_ci_state *state,
   if (state->write_fn == NULL || state->subscribers == NULL) return MIDI2_CI_OK;
 
   for (i = 0; i < state->subscriber_capacity; i++) {
-    if (!state->subscribers[i].in_use) continue;
-    if (strncmp(state->subscribers[i].name_copy, resource_name, 36) != 0) continue;
+    const midi2_ci_subscriber *sub = &state->subscribers[i];
+    if (!sub->in_use) continue;
+    if (strncmp(sub->name_copy, resource_name, 36) != 0) continue;
 
-    uint8_t frame[128];
+    uint8_t frame[96];
     uint8_t hdr[64];
     uint16_t hdr_n = 0;
-    size_t name_len = strlen(state->subscribers[i].name_copy);
-    if (name_len > 36u) name_len = 36u;
+    size_t id_len = strlen(sub->subscribe_id);
 
     memcpy(hdr + hdr_n, HDR_PREFIX, sizeof HDR_PREFIX - 1u);
     hdr_n = (uint16_t)(hdr_n + (sizeof HDR_PREFIX - 1u));
-    memcpy(hdr + hdr_n, state->subscribers[i].name_copy, name_len);
-    hdr_n = (uint16_t)(hdr_n + name_len);
+    memcpy(hdr + hdr_n, sub->subscribe_id, id_len);
+    hdr_n = (uint16_t)(hdr_n + id_len);
     memcpy(hdr + hdr_n, HDR_SUFFIX, sizeof HDR_SUFFIX - 1u);
     hdr_n = (uint16_t)(hdr_n + (sizeof HDR_SUFFIX - 1u));
 
-    uint16_t frame_n = midi2_ci_build_pe_notify(
+    state->pe_request_id = (uint8_t)((state->pe_request_id + 1u) & 0x7Fu);
+    uint16_t frame_n = midi2_ci_build_pe_subscribe(
         frame, CI_RESPONDER_VERSION,
-        state->muid,
-        state->subscribers[i].caller_muid,
-        0 /* request_id */,
+        state->muid, sub->caller_muid,
+        state->pe_request_id,
         hdr, hdr_n,
         1, 1,
         NULL, 0);
     if (frame_n == 0) continue;
-    ci_send(state, 0 /* group */, frame, frame_n);
+    ci_send(state, sub->group, frame, frame_n);
   }
   return MIDI2_CI_OK;
 }
@@ -467,18 +503,18 @@ static const char PE_HDR_404[] = "{\"status\":404}";
 #define CI_PE_REPLY_MAX 512
 #define CI_PE_BODY_MAX  448
 
-/* Extract the "resource" string value from a PE inquiry header JSON. Returns a
- * pointer into hdr with *out_len set, or NULL if absent. Minimal scanner: no
- * escape handling (PE resource names are plain identifiers per M2-105). */
-static const char *ci_pe_resource(const uint8_t *hdr, uint16_t hdr_len,
-                                     uint16_t *out_len) {
-  static const char KEY[] = "\"resource\"";
-  const uint16_t klen = (uint16_t)(sizeof(KEY) - 1);
+/* Extract the string value of a quoted key (e.g. "\"resource\"") from a PE
+ * header JSON. Returns a pointer into hdr with *out_len set, or NULL if
+ * absent. Minimal scanner: no escape handling (resource names, commands and
+ * Subscription Ids are plain identifiers per M2-103 and M2-105). */
+static const char *ci_pe_json_str(const uint8_t *hdr, uint16_t hdr_len,
+                                     const char *key, uint16_t *out_len) {
+  const uint16_t klen = (uint16_t)strlen(key);
   uint16_t i;
   *out_len = 0;
   if (hdr == NULL || hdr_len < klen) return NULL;
   for (i = 0; (uint16_t)(i + klen) <= hdr_len; i++) {
-    if (memcmp(hdr + i, KEY, klen) != 0) continue;
+    if (memcmp(hdr + i, key, klen) != 0) continue;
     i = (uint16_t)(i + klen);
     while (i < hdr_len && (hdr[i] == ' ' || hdr[i] == ':')) i++;
     if (i >= hdr_len || hdr[i] != '"') return NULL;
@@ -491,6 +527,15 @@ static const char *ci_pe_resource(const uint8_t *hdr, uint16_t hdr_len,
     }
   }
   return NULL;
+}
+
+static const char *ci_pe_resource(const uint8_t *hdr, uint16_t hdr_len,
+                                     uint16_t *out_len) {
+  return ci_pe_json_str(hdr, hdr_len, "\"resource\"", out_len);
+}
+
+static bool ci_str_eq(const char *s, uint16_t len, const char *lit) {
+  return (uint16_t)strlen(lit) == len && memcmp(s, lit, len) == 0;
 }
 
 /* Find a registered property whose name matches the requested resource. */
@@ -509,14 +554,17 @@ static const midi2_ci_property *ci_pe_find_property(const midi2_ci_state *state,
 }
 
 /* Build the built-in ResourceList body: a JSON array of {"resource":"NAME"}
- * for every registered property. Emits only entries that fit whole, always
+ * for every registered property, with "canSubscribe":true on subscribable
+ * ones (M2-103 §11 item 1). Emits only entries that fit whole, always
  * closing the array, so the result is valid JSON even when it overflows (a
  * truncated but well-formed list rather than an empty or half-written body).
  * Returns bytes written (>= 2, i.e. at least "[]"), or 0 if max < 2. */
 static uint16_t ci_pe_build_resource_list(const midi2_ci_state *state,
                                             uint8_t *out, uint16_t max) {
   static const char PRE[] = "{\"resource\":\"";
+  static const char SUB[] = ",\"canSubscribe\":true";
   const uint16_t prelen = (uint16_t)(sizeof(PRE) - 1);
+  const uint16_t sublen = (uint16_t)(sizeof(SUB) - 1);
   uint16_t p = 0;
   uint8_t emitted = 0;
   uint8_t i;
@@ -524,16 +572,20 @@ static uint16_t ci_pe_build_resource_list(const midi2_ci_state *state,
   out[p++] = '[';
   for (i = 0; i < state->property_count; i++) {
     const char *name = state->properties[i].name;
-    uint16_t namelen, need, k;
+    uint16_t namelen, need, k, extra;
     if (name == NULL) continue;
     namelen = (uint16_t)strlen(name);
-    /* comma? + {"resource":" + name + "} , plus 1 reserved for closing ']'. */
-    need = (uint16_t)((emitted > 0 ? 1u : 0u) + prelen + namelen + 2u + 1u);
+    extra = state->properties[i].subscribable ? sublen : 0u;
+    /* comma? + {"resource":" + name + " + canSubscribe? + } , plus 1
+     * reserved for closing ']'. */
+    need = (uint16_t)((emitted > 0 ? 1u : 0u) + prelen + namelen + 1u + extra + 1u + 1u);
     if ((uint16_t)(p + need) > max) break;  /* stop at the last whole entry */
     if (emitted > 0) out[p++] = ',';
     for (k = 0; k < prelen; k++)   out[p++] = (uint8_t)PRE[k];
     for (k = 0; k < namelen; k++)  out[p++] = (uint8_t)name[k];
-    out[p++] = '"'; out[p++] = '}';
+    out[p++] = '"';
+    for (k = 0; k < extra; k++)    out[p++] = (uint8_t)SUB[k];
+    out[p++] = '}';
     emitted++;
   }
   out[p++] = ']';
@@ -750,7 +802,101 @@ static void ci_handle_pe_set(midi2_ci_state *state, uint8_t group,
 }
 
 /*--------------------------------------------------------------------+
- * Invalidate MUID handler (M2-101-UM §3.5 + Appendix E)
+ * PE Subscription handler (M2-103 §11) -- Responder side
+ *
+ * "start": registers the Initiator on a subscribable resource and replies
+ *   {"status":200,"subscribeId":"<id>"}. 400 without a resource, 404 for
+ *   an unknown one, 405 when it is not subscribable, 343 when the registry
+ *   is full. A repeated start keeps the existing Subscription Id.
+ * "end": the Initiator that owns the Subscription Id ends it, 200; any
+ *   other MUID or an unknown id gets 404.
+ * No "command": 400.
+ * "partial", "full", "notify" are Responder-to-Initiator updates. They
+ * belong to a subscription this device started as an Initiator, so they
+ * are left to the application (returns false, no reply).
+ * Without a subscriber registry (midi2_ci_init) the message is not
+ * handled here either.
+ *--------------------------------------------------------------------*/
+static const char PE_HDR_343[] = "{\"status\":343}";
+static const char PE_HDR_405[] = "{\"status\":405}";
+
+static void ci_send_subscription_reply(midi2_ci_state *state, uint8_t group,
+                                          uint32_t dst_muid, uint8_t request_id,
+                                          const char *hdr, uint16_t hdr_len) {
+  uint8_t reply[80];
+  uint16_t reply_len = midi2_ci_build_pe_subscribe_reply(
+      reply, CI_RESPONDER_VERSION, state->muid, dst_muid, request_id,
+      (const uint8_t *)hdr, hdr_len, 1, 1, NULL, 0);
+  ci_send(state, group, reply, reply_len);
+}
+
+static bool ci_handle_pe_subscription(midi2_ci_state *state, uint8_t group,
+                                        const uint8_t *data, uint16_t length) {
+  if (state->subscribers == NULL || length < 16) return false;
+
+  uint32_t src_muid   = midi2_ci_get_src_muid(data);
+  uint8_t  request_id = midi2_ci_get_pe_request_id(data);
+  uint16_t hdr_len    = midi2_ci_get_pe_header_len(data);
+  const uint8_t *inq  = (length >= (uint16_t)(16 + hdr_len)) ? (data + 16) : NULL;
+
+  uint16_t cmd_len = 0;
+  const char *cmd = ci_pe_json_str(inq, hdr_len, "\"command\"", &cmd_len);
+  const char *status = PE_HDR_400;
+  uint16_t status_len = (uint16_t)(sizeof(PE_HDR_400) - 1);
+
+  if (cmd != NULL && ci_str_eq(cmd, cmd_len, "start")) {
+    uint16_t res_len = 0;
+    const char *res = ci_pe_resource(inq, hdr_len, &res_len);
+    const midi2_ci_property *prop = res ? ci_pe_find_property(state, res, res_len) : NULL;
+    if (res == NULL) {
+      /* stays 400 */
+    } else if (prop == NULL) {
+      status = PE_HDR_404; status_len = (uint16_t)(sizeof(PE_HDR_404) - 1);
+    } else if (!prop->subscribable) {
+      status = PE_HDR_405; status_len = (uint16_t)(sizeof(PE_HDR_405) - 1);
+    } else {
+      int slot = ci_sub_add(state, src_muid, prop->name, group);
+      if (slot < 0) {
+        status = PE_HDR_343; status_len = (uint16_t)(sizeof(PE_HDR_343) - 1);
+      } else {
+        /* {"status":200,"subscribeId":"<id>"}: 29 + 8 + 2 = 39 bytes max. */
+        static const char OK_PRE[] = "{\"status\":200,\"subscribeId\":\"";
+        char hdr[48];
+        const char *id = state->subscribers[slot].subscribe_id;
+        uint16_t n = (uint16_t)(sizeof(OK_PRE) - 1);
+        uint16_t id_len = (uint16_t)strlen(id);
+        memcpy(hdr, OK_PRE, n);
+        memcpy(hdr + n, id, id_len); n = (uint16_t)(n + id_len);
+        hdr[n++] = '"'; hdr[n++] = '}';
+        ci_send_subscription_reply(state, group, src_muid, request_id, hdr, n);
+        return true;
+      }
+    }
+  } else if (cmd != NULL && ci_str_eq(cmd, cmd_len, "end")) {
+    uint16_t id_len = 0;
+    const char *id = ci_pe_json_str(inq, hdr_len, "\"subscribeId\"", &id_len);
+    uint8_t i;
+    status = PE_HDR_404; status_len = (uint16_t)(sizeof(PE_HDR_404) - 1);
+    for (i = 0; id != NULL && i < state->subscriber_capacity; i++) {
+      const midi2_ci_subscriber *sub = &state->subscribers[i];
+      if (!sub->in_use || sub->caller_muid != src_muid) continue;
+      if (!ci_str_eq(id, id_len, sub->subscribe_id)) continue;
+      ci_sub_release(state, i);
+      status = PE_HDR_OK; status_len = (uint16_t)(sizeof(PE_HDR_OK) - 1);
+      break;
+    }
+  } else if (cmd != NULL && (ci_str_eq(cmd, cmd_len, "partial")
+                             || ci_str_eq(cmd, cmd_len, "full")
+                             || ci_str_eq(cmd, cmd_len, "notify"))) {
+    return false;  /* an update for the app's own subscription */
+  }
+
+  ci_send_subscription_reply(state, group, src_muid, request_id, status, status_len);
+  return true;
+}
+
+/*--------------------------------------------------------------------+
+ * Invalidate MUID handler (M2-101-UM §3.5 + Appendix F)
  *
  * If the message's target MUID matches ours, regenerate it via the
  * installed RNG. Without an RNG the request is silently ignored (v0.2.3
@@ -777,15 +923,17 @@ static void ci_reannounce_discovery(midi2_ci_state *state, uint8_t group) {
 static void ci_handle_invalidate_muid(midi2_ci_state *state, uint8_t group,
                                          const uint8_t *data, uint16_t length) {
   if (length < 17) return;
-  if (state->rng == NULL) return;
   uint32_t target = midi2_ci_get_target_muid(data);
+  /* M2-103 §11.5: the subscriptions end with the MUID, RNG or not. */
+  ci_sub_drop_muid(state, target, target == state->muid);
+  if (state->rng == NULL) return;
   if (target != state->muid) return;
   midi2_ci_new_muid(state);
   ci_reannounce_discovery(state, group);
 }
 
 /*--------------------------------------------------------------------+
- * MUID collision detection (M2-101-UM Appendix E §2)
+ * MUID collision detection (M2-101-UM Appendix F §2)
  *
  * Any inbound CI message whose src_muid matches ours means a peer is
  * using our MUID. Resolution: pick a new MUID and broadcast Invalidate
@@ -797,6 +945,7 @@ static void ci_check_muid_collision(midi2_ci_state *state, uint8_t group,
   if (peer_src_muid != state->muid) return;
   uint32_t old = state->muid;
   midi2_ci_new_muid(state);
+  ci_sub_drop_muid(state, old, true);  /* §11.5: they were bound to old */
   if (state->write_fn == NULL) return;
   if (!state->auto_invalidate_on_collision) return;
   uint8_t buf[24];
@@ -807,7 +956,7 @@ static void ci_check_muid_collision(midi2_ci_state *state, uint8_t group,
 }
 
 /*--------------------------------------------------------------------+
- * NAK builder (M2-101-UM Appendix E)
+ * NAK builder (M2-101-UM Appendix F)
  *
  * Build a Sub-ID#2 0x7F NAK with status NOT_SUPPORTED for a given
  * original sub-id. Used when nak_on_unknown is enabled.
@@ -969,6 +1118,19 @@ bool midi2_ci_process_sysex(midi2_ci_state *state,
       ci_handle_pe_set(state, group, data, length);
       return true;
 
+    case MIDI2_CI_PE_SUBSCRIBE:
+      if (ci_handle_pe_subscription(state, group, data, length)) return true;
+      if (state->subscribers == NULL && state->nak_on_unknown) {
+        ci_send_nak_not_supported(state, group, data, sub_id);
+        return true;
+      }
+      return false;
+
+    case MIDI2_CI_PE_SUBSCRIBE_REPLY:
+      /* The Initiator acknowledging a subscription update: nothing to do,
+       * and never a NAK. */
+      return true;
+
     case MIDI2_CI_PI_CAPABILITY:
       ci_handle_process_inquiry(state, group, data, length);
       return true;
@@ -978,7 +1140,7 @@ bool midi2_ci_process_sysex(midi2_ci_state *state,
       return true;
 
     default:
-      /* Appendix E: "Be able to send a NAK message when appropriate."
+      /* Appendix F: "Be able to send a NAK message when appropriate."
        * When nak_on_unknown is set, reply with Sub-ID#2 0x7F
        * status NOT_SUPPORTED. Otherwise the v0.2.3 behavior (silent
        * fall-through to return false) is preserved. */

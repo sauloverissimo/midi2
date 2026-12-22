@@ -28,7 +28,7 @@
  * Part of midi2 - Portable MIDI 2.0 library (C99)
  * https://github.com/sauloverissimo/midi2
  *
- * Spec: MIDI-CI (M2-101-UM v1.2, Jun 2023)
+ * Spec: MIDI-CI (M2-101-UM v1.2.1, Dec 2025)
  */
 
 #ifndef MIDI2_CI_H
@@ -89,6 +89,12 @@ typedef struct {
   uint32_t caller_muid;
   char     name_copy[37];
   uint8_t  in_use;  /**< 0 = free slot; non-zero = active */
+  /** Subscription Id assigned by the responder (M2-103 §11.1: up to 8
+   *  chars of a-z, 0-9, _), NUL-terminated. (v0.11.0+) */
+  char     subscribe_id[9];
+  /** UMP Group the subscription was started on; updates go out on it.
+   *  (v0.11.0+) */
+  uint8_t  group;
 } midi2_ci_subscriber;
 
 /*--------------------------------------------------------------------+
@@ -158,7 +164,7 @@ typedef struct {
 
   /* When true, the convenience responder broadcasts an Invalidate MUID
    * frame for the old MUID whenever it regenerates because an inbound
-   * src_muid collided with ours. M2-101-UM Appendix E 2. Default: true
+   * src_muid collided with ours. M2-101-UM Appendix F 2. Default: true
    * (v0.3.0+). Implementation was already present in v0.2.4 but always
    * on; this flag gates it. */
   bool               auto_invalidate_on_collision;
@@ -168,6 +174,10 @@ typedef struct {
   midi2_ci_subscriber *subscribers;
   uint8_t              subscriber_capacity;
   uint8_t              subscriber_count;
+
+  /* Request Id for PE messages the responder originates (subscription
+   * updates). 7-bit, advanced per message. (v0.11.0+) */
+  uint8_t              pe_request_id;
 } midi2_ci_state;
 
 /*--------------------------------------------------------------------+
@@ -229,7 +239,7 @@ void midi2_ci_set_rng(midi2_ci_state *state,
 
 /** Enable/disable automatic NAK (Sub-ID#2 0x7F, status 0x01 NOT_SUPPORTED)
  *  replies for CI sub-ids the convenience responder does not handle.
- *  M2-101-UM Appendix E requires a device to "Be able to send a NAK message
+ *  M2-101-UM Appendix F requires a device to "Be able to send a NAK message
  *  when appropriate". Default: false (v0.2.3 compatible).
  *  Safe to call with NULL state (no-op). (v0.2.4+) */
 void midi2_ci_set_nak_on_unknown(midi2_ci_state *state, bool enabled);
@@ -293,7 +303,10 @@ int midi2_ci_pe_set_subscribable(midi2_ci_state *state,
 
 /** Register a subscriber (caller_muid) for the named PE resource. The
  *  property must be registered and marked subscribable. Duplicate
- *  (muid, name) pairs are idempotent and return OK.
+ *  (muid, name) pairs are idempotent and return OK. The slot gets a
+ *  Subscription Id and Group 0. A state built with midi2_ci_init_ex
+ *  registers subscribers on its own when an Initiator sends a
+ *  Subscription "start" (M2-103 §11), so most apps never call this.
  *  Safe to call with NULL state or NULL resource_name (returns
  *  MIDI2_CI_ERR_NULL).
  *  @return MIDI2_CI_OK, MIDI2_CI_ERR_NULL (NULL state or resource_name),
@@ -311,7 +324,12 @@ int midi2_ci_subscribe_add(midi2_ci_state *state, uint32_t caller_muid,
 int midi2_ci_subscribe_remove(midi2_ci_state *state, uint32_t caller_muid,
                                const char *resource_name);
 
-/** Fan out a PE Notify frame to every subscriber of the named resource.
+/** Tell every subscriber of the named resource that its data changed.
+ *  Each one gets a Subscription message (0x38) with header
+ *  {"command":"notify","subscribeId":"<id>"} and no body, on the Group
+ *  the subscription was started on (M2-103 §11.1). The Initiator then
+ *  refreshes with Inquiry: Get Property Data. The Notify message (0x3F)
+ *  is not sent (MIDI-CI v1.2.1 §8.13). (0x38 since v0.11.0)
  *  Returns MIDI2_CI_OK even when the subscriber list is empty, or
  *  MIDI2_CI_ERR_NOT_FOUND when the property is unknown. Emission uses
  *  the state's write_fn (same path as Discovery / PE Reply).

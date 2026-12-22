@@ -19,7 +19,7 @@
 
 midi2 is a small piece of infrastructure for boards that already have too much to do. Sound chips, displays, USB stacks, sensors, network. MIDI 2.0 arrives at the transport layer as 32-bit words; midi2 turns those words into structured events and stays out of the way the rest of the time.
 
-The library implements 100% of the UMP format (M2-104-UM v1.1.2) and 100% of MIDI-CI (M2-101-UM v1.2). The application owns memory and decides which modules to link. The transport (USB, BLE, network, serial) lives somewhere else, by design.
+The library implements 100% of the UMP format (M2-104-UM v1.1.2) and 100% of MIDI-CI (M2-101-UM v1.2.1). The application owns memory and decides which modules to link. The transport (USB, BLE, network, serial) lives somewhere else, by design.
 
 ## Wrappers
 
@@ -63,7 +63,7 @@ The first published wrapper is [**midi2cpp**](https://github.com/sauloverissimo/
 | Spec | Document | Coverage |
 |------|----------|----------|
 | **M2-104-UM v1.1.2** | UMP Format and MIDI 2.0 Protocol | 100% (all message types MT 0x0 through 0xF) |
-| **M2-101-UM v1.2** | MIDI-CI | 100% (all 31 messages, 4 categories, Appendix E responder) |
+| **M2-101-UM v1.2.1** | MIDI-CI | 100% (all 31 messages, 4 categories, Appendix F responder) |
 | **M2-115-U v1.0.2** | Bit Scaling and Resolution | 100% (round-trip safe 7/14/16/32 bit) |
 | **M2-116-U v1.0** | MIDI Clip File | Partial (Delta Clockstamp, Start/End of Clip) |
 
@@ -112,7 +112,7 @@ The amalgam (`dist/midi2.h` + `dist/midi2.c`) is the recommended path. For finer
 | `midi2_conv` | `.h` `.c` | Caller-allocated | MIDI 1.0 byte stream to UMP (Running Status, streaming SysEx, M2-104 7.7.1 interspersing, MT 0x2 to MT 0x4 translation). |
 | `midi2_ci_msg` | `.h` | Stateless | MIDI-CI message construction and parsing. All 32 messages. |
 | `midi2_ci_dispatch` | `.h` `.c` | Caller-allocated | Typed CI dispatch (33 callbacks). |
-| `midi2_ci` | `.h` `.c` | Caller-allocated | Convenience CI responder: Discovery, Profiles, PE (Subscribe/Notify), Process Inquiry, MUID collision detection, optional NAK-on-unknown. Appendix E complete. |
+| `midi2_ci` | `.h` `.c` | Caller-allocated | Convenience CI responder: Discovery, Profiles, PE Subscription (start, end, notify updates), Process Inquiry, MUID collision detection, optional NAK-on-unknown. Appendix F complete. |
 
 `midi2_msg` alone is a header include with zero overhead.
 
