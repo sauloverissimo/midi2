@@ -28,7 +28,7 @@
  * Part of midi2 - Portable MIDI 2.0 library (C99)
  * https://github.com/sauloverissimo/midi2
  *
- * Spec: MIDI-CI (M2-101-UM v1.2, Jun 2023)
+ * Spec: MIDI-CI (M2-101-UM v1.2.1, Dec 2025)
  */
 
 #ifndef MIDI2_CI_DISPATCH_H
@@ -46,7 +46,7 @@ extern "C" {
  * midi2_ci_dispatch -- Typed MIDI-CI message dispatch
  *
  * Parses reassembled SysEx payloads and calls granular, semantically-
- * named callbacks for every MIDI-CI message type in M2-101-UM v1.2.
+ * named callbacks for every MIDI-CI message type in M2-101-UM v1.2.1.
  *
  * Usage:
  *   midi2_ci_dispatch dp;

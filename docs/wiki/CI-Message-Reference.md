@@ -1,6 +1,6 @@
 # MIDI-CI Message Reference
 
-Developer reference for MIDI-CI messages as implemented by midi2, based on M2-101-UM v1.2 published by [The MIDI Association](https://www.midi.org) and [AMEI](http://www.amei.or.jp).
+Developer reference for MIDI-CI messages as implemented by midi2, based on M2-101-UM v1.2.1 published by [The MIDI Association](https://www.midi.org) and [AMEI](http://www.amei.or.jp).
 
 ## Common Header Format
 
@@ -11,7 +11,7 @@ All MIDI-CI messages are carried inside Universal System Exclusive (without F0/F
 [1]  DevID   0x00-0x0F=channel, 0x7E=group, 0x7F=function block
 [2]  0x0D    MIDI-CI Sub-ID#1
 [3]  Sub-ID  Message type (see tables below)
-[4]  Ver     MIDI-CI Message Version (0x01=v1.1, 0x02=v1.2)
+[4]  Ver     MIDI-CI Message Version (0x01=v1.1, 0x02=v1.2 and v1.2.1)
 [5..8]       Source MUID (4 bytes, 7-bit LSB first)
 [9..12]      Destination MUID (4 bytes, 7-bit LSB first)
 [13..]       Message-specific data
@@ -98,7 +98,7 @@ After header: Manufacturer ID (3 bytes), Device Family (2 bytes), Model Number (
 | 0x37 | Reply to Set Property | Responder | `midi2_ci_build_pe_set_reply` | `on_pe_set_reply` |
 | 0x38 | Subscription | Either | `midi2_ci_build_pe_subscribe` | `on_pe_subscribe` |
 | 0x39 | Reply to Subscription | Either | `midi2_ci_build_pe_subscribe_reply` | `on_pe_subscribe_reply` |
-| 0x3F | Notify | Either | `midi2_ci_build_pe_notify` | `on_pe_notify` |
+| 0x3F | Notify (should not be sent since v1.2.1; receive only) | Either | `midi2_ci_build_pe_notify` | `on_pe_notify` |
 
 ### PE Data Message Format (shared by 0x34-0x3F)
 

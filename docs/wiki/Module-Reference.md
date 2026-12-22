@@ -260,7 +260,7 @@ dp.on_note_on = my_handler;  /* receives both MT 0x2 and MT 0x4 messages */
 
 **Type**: Header-only, stateless. No compilation needed.
 
-Construction and parsing for all 32 MIDI-CI messages per M2-101-UM v1.2.
+Construction and parsing for all 32 MIDI-CI messages per M2-101-UM v1.2.1.
 
 ### Categories
 
@@ -308,7 +308,7 @@ midi2_ci_dispatch_feed(&ci_dp, group, sysex_data, sysex_len);
 **Type**: Compiled. Links with: `midi2_ci_msg.h`, `midi2_proc.h`.
 
 Convenience auto-responder for devices. Since **v0.2.4** it covers the
-full M2-101-UM Appendix E "minimum MIDI-CI" checklist when an RNG is
+full M2-101-UM Appendix F "minimum MIDI-CI" checklist when an RNG is
 installed and `nak_on_unknown` is enabled:
 
 - Discovery Reply advertising Profile + PE + Process Inquiry
@@ -324,9 +324,22 @@ installed and `nak_on_unknown` is enabled:
 **v0.3.0** adds a Subscribe/Notify state machine for property change tracking:
 
 - `midi2_ci_subscribe_add(&ci, peer_muid, resource)` registers a subscriber
-- Property changes call `midi2_ci_notify(&ci, resource, body, len)` to broadcast PE Notify
+- `midi2_ci_notify_property_changed(&ci, resource)` tells every subscriber the resource changed
 - `midi2_ci_init_ex()` extends `midi2_ci_init` with subscriber storage
 - `auto_invalidate_on_collision` flag automates MUID collision broadcast
+
+**v0.11.0** makes the responder handle PE Subscription per M2-103 §11 when the
+state has a subscriber registry (`midi2_ci_init_ex`):
+
+- Subscription `"start"` on a subscribable resource registers the Initiator and
+  replies `{"status":200,"subscribeId":"sub0"}`; 400 / 404 / 405 / 343 otherwise
+- Subscription `"end"` from the owning Initiator ends it
+- `midi2_ci_notify_property_changed` sends a Subscription message (0x38) with
+  `"command":"notify"` and the Subscription Id, on the subscription's Group.
+  The Notify message (0x3F) is not sent (MIDI-CI v1.2.1 §8.13)
+- Invalidate MUID ends the subscriptions of that MUID (all of them when it
+  names the responder)
+- The built-in ResourceList marks subscribable resources with `"canSubscribe":true`
 
 ```c
 static uint32_t platform_rng(void *ctx) { (void)ctx; return esp_random(); }
