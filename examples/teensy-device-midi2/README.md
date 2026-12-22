@@ -12,6 +12,8 @@ emits a one-note MIDI 2.0 demo so a host sees live traffic.
 
 > ![override](https://img.shields.io/badge/-cores%20fork-purple.svg) **Teensy cores fork required.** Built against [`sauloverissimo/cores`](https://github.com/sauloverissimo/cores/tree/feature/usb-midi2-descriptors) branch `feature/usb-midi2-descriptors` (USB MIDI 2.0 descriptor + raw UMP I/O primitives, submitted upstream as [PaulStoffregen/cores#803](https://github.com/PaulStoffregen/cores/pull/803)). Overlay the eight files the fork changes in `teensy4/` (`usb.c`, `usb_desc.c`, `usb_desc.h`, `usb_midi.c`, `usb_midi.h`, `usb_midi2.c`, `usb_midi2.h`, `usb_names.h`) onto your Teensyduino install at `~/.arduino15/packages/teensy/hardware/avr/<version>/cores/teensy4/`. The fork is transport only: all UMP parsing, MIDI-CI and Stream logic lives in this sketch through the midi2 library.
 
+> ![boards](https://img.shields.io/badge/-boards-blue.svg) **USB Type menu entries.** The "MIDI 2.0" entries under Tools > USB Type come from a `boards.local.txt`, which is not part of the cores fork. Copy [`boards.local.txt`](https://github.com/sauloverissimo/midi2cpp/blob/main/examples/teensy41-midi2/boards.local.txt) from the midi2cpp `teensy41-midi2` recipe into `~/.arduino15/packages/teensy/hardware/avr/<version>/` (on the classic Arduino IDE 1.8.19, `<arduino>/hardware/teensy/avr/`), then restart the Arduino IDE. Without it the `usb=midi2` option does not exist, and a build with the plain "MIDI" USB Type enumerates as a MIDI 1.0 device. The snippet was contributed by **h4yn0nnym0u5e** on the PJRC forum.
+
 ## USB identity
 
 | Field | Value |
@@ -33,7 +35,8 @@ VID:PID per USB-IF rules.
 ## Build
 
 Requires Arduino IDE 2.x or arduino-cli with Teensyduino 1.60+, the cores fork
-overlaid (see note above), and the midi2 library v0.10.0 or later on the sketchbook.
+overlaid and `boards.local.txt` installed (see notes above), and the midi2
+library v0.10.0 or later on the sketchbook.
 
 ```bash
 arduino-cli compile --fqbn teensy:avr:teensy41:usb=midi2 .
