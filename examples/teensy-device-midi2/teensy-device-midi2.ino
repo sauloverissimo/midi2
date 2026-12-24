@@ -7,8 +7,9 @@
  * MIDI 2.0 demo so a host sees live traffic. Validated end to end against the
  * official MIDI 2.0 Workbench.
  *
- * Board setup: Tools > USB Type > "MIDI" on a Teensy 4.x, using the Teensy
- * core build that ships the USB MIDI 2.0 (usbMIDI2) endpoint.
+ * Board setup: Tools > USB Type > "MIDI 2.0" on a Teensy 4.x, using the Teensy
+ * core build that ships the USB MIDI 2.0 (usbMIDI2) endpoint. The menu entry
+ * comes from a boards.local.txt; see the README next to this sketch.
  */
 
 #include <midi2.h>
